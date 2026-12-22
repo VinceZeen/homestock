@@ -504,8 +504,10 @@ function advise(item){
   const en = encodeURIComponent(item.name);
   const zh = encodeURIComponent(zhQuery(item.name));
   return { verdict, why, cls, links: [
-    { label:"Taobao 淘宝", sub:"7–14 days", url:`https://s.taobao.com/search?q=${zh}` },
-    { label:"Pinduoduo 拼多多", sub:"10–20 days", url:`https://mobile.yangkeduo.com/search_result.html?search_key=${zh}` },
+    { label:"Taobao 淘宝", sub:"7–14 days", url:`https://s.taobao.com/search?q=${zh}`,
+      app:`taobao://s.taobao.com/search?q=${zh}` },
+    { label:"Pinduoduo 拼多多", sub:"10–20 days", url:`https://mobile.yangkeduo.com/search_result.html?search_key=${zh}`,
+      app:`pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=${zh}` },
     { label:"Shopee SG", sub:"1–3 days", url:`https://shopee.sg/search?keyword=${en}` },
     { label:"FairPrice", sub:"today / next day", url:`https://www.fairprice.com.sg/search?query=${en}` },
   ]};
@@ -798,8 +800,12 @@ Respond ONLY with minified JSON, no markdown, exactly this shape: {"count": <int
   return out;
 }
 
+// iPadOS reports itself as a Mac, so touch support is what tells them apart.
+const isMobile = /iPhone|iPad|iPod|Android/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints>1);
 function openAdvice(item){
   const a = advise(item);
+  const term = zhQuery(item.name);
+  const apps = isMobile ? a.links.filter(l=>l.app) : [];
   const ov = document.createElement("div");
   ov.className = "overlay";
   ov.innerHTML = `<div class="sheet">
@@ -808,14 +814,17 @@ function openAdvice(item){
     <p class="why">${a.why}</p>
     <label>Check live prices</label>
     <div class="shoplinks">
-      ${a.links.map(l=>`<a href="${l.url}" target="_blank" rel="noopener">
-        <span>${l.label}</span><small>${l.sub}</small></a>`).join("")}
+      ${a.links.map(l=> apps.includes(l)
+        ? `<a href="${l.app}" data-app><span>${l.label}</span><small>${l.sub} · opens app</small></a>`
+        : `<a href="${l.url}" target="_blank" rel="noopener"><span>${l.label}</span><small>${l.sub}</small></a>`).join("")}
     </div>
-    <div class="note" style="margin-top:14px">Lead times are typical for delivery to Singapore. Searches on Taobao/PDD open with the Chinese product name pre-filled.</div>
+    <div class="note" style="margin-top:14px">Lead times are typical for delivery to Singapore. Searches on Taobao/PDD use the Chinese product name.</div>
+    ${apps.length ? `<div class="note">Tapping an app button also copies "${esc(term)}", so you can paste it into the app's search bar if needed. App not opening? Use the website: ${apps.map(l=>`<a href="${l.url}" target="_blank" rel="noopener">${l.label}</a>`).join(" · ")}</div>` : ""}
   </div>`;
   document.body.appendChild(ov);
   ov.onclick = (e)=>{ if(e.target===ov) ov.remove(); };
   ov.querySelector(".x").onclick = ()=>ov.remove();
+  ov.querySelectorAll("[data-app]").forEach(el=> el.onclick=()=>{ navigator.clipboard?.writeText(term).catch(()=>{}); });
 }
 
 // ---------- render ----------
