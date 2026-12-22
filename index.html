@@ -90,6 +90,8 @@
   .shoptop{display:flex;align-items:center;gap:12px;min-width:0}
   .shoptop .info{min-width:0}
   .shopbtns{display:flex;gap:10px;justify-content:flex-end}
+  .shopcard .meta{flex-wrap:wrap}
+  .badge.ordered{background:#EEF3F3;color:var(--accent)}
   .advice{background:#EEF3F3;color:var(--accent);font-size:12px;font-weight:700;border-radius:10px;padding:9px 10px;white-space:nowrap}
   .verdict{font-size:15px;font-weight:800;border-radius:12px;padding:12px 16px;margin-bottom:12px}
   .verdict.ok{background:var(--ok-bg);color:var(--ok)} .verdict.low{background:var(--low-bg);color:var(--low)} .verdict.out{background:var(--out-bg);color:var(--out)}
@@ -202,9 +204,6 @@
     .qty b{font-size:22px}
     .qty span{font-size:12px}
     .restock,.advice{font-size:14px;padding:11px 14px}
-    .shopcard{flex-direction:row;align-items:center}
-    .shopcard .shoptop{flex:1}
-    .shopbtns{flex-shrink:0}
     .del{font-size:18px}
     .hint{font-size:13px;padding:16px 32px 0}
     .empty{font-size:16px}
@@ -418,7 +417,7 @@ async function changeQty(id, delta){
   const qty = Math.max(0, it.qty+delta);
   await updateDoc(doc(itemsCol(), id), {
     qty, fullQty: Math.max(it.fullQty||1, qty),
-    bought:false, updatedAt:serverTimestamp(),
+    ...(delta>0 ? { bought:false } : {}), updatedAt:serverTimestamp(),
     ...usagePatch(it, qty)
   });
 }
@@ -429,7 +428,7 @@ async function restock(id){
   });
   toast(`${it.name} restocked`);
 }
-async function toggleBought(id, v){ await updateDoc(doc(itemsCol(), id), { bought:v }); }
+async function toggleBought(id, v){ await updateDoc(doc(itemsCol(), id), { bought:v, orderedAt: v ? Date.now() : null }); }
 async function removeItem(id){ await deleteDoc(doc(itemsCol(), id)); }
 // Usage-history deletion: stock quantity is untouched; lastUsedAt follows the newest remaining entry.
 async function deleteUsageEntry(id, at){
@@ -520,6 +519,7 @@ const AGENT_PROMPT = `You are the HomeStock assistant — an AI agent inside a s
 Each item has a quantity, a unit, and a "low at" threshold. At or below the threshold it is "low"; at 0 it is "out". Low and out items appear on the shopping list automatically.
 Rules:
 - Always call get_inventory before answering anything about stock, so you work from the live list.
+- "I ordered / bought it online" means it has not arrived: use mark_bought, not restock_item.
 - When the user says they used, finished, bought or found something, update it with tools (set_quantity, restock_item, add_item) — don't just talk about it. Report what you changed.
 - When adding items, pick a sensible category and unit yourself; only ask if the item is genuinely ambiguous. Defaults: qty 1, low at 1.
 - Only call remove_item when the user clearly asked to delete; otherwise confirm first.
@@ -530,7 +530,7 @@ Rules:
 
 const agentTools = [{ functionDeclarations: [
   { name:"get_inventory",
-    description:"Read the household's live stock list: every item with its quantity, unit, low-at threshold, status (ok/low/out), category, and whether it's already ticked as bought on the shopping list." },
+    description:"Read the household's live stock list: every item with its quantity, unit, low-at threshold, status (ok/low/out), category, and whether it has been ordered but not yet arrived." },
   { name:"add_item",
     description:"Add a new item to the stock list. Fails if an item with the same name already exists.",
     parameters: Schema.object({ properties:{
@@ -550,10 +550,10 @@ const agentTools = [{ functionDeclarations: [
     description:"Mark an item as restocked: quantity returns to its usual full level and it leaves the shopping list.",
     parameters: Schema.object({ properties:{ name: Schema.string({ description:"Name of an existing item" }) } }) },
   { name:"mark_bought",
-    description:"Tick or untick an item as bought on the shopping list (does not change its quantity).",
+    description:"Mark or unmark an item as ordered but not yet arrived (does not change its quantity). When the parcel arrives, use restock_item.",
     parameters: Schema.object({ properties:{
       name: Schema.string({ description:"Name of an existing item" }),
-      bought: Schema.boolean({ description:"true = ticked as bought" }),
+      bought: Schema.boolean({ description:"true = ordered, on the way" }),
     } }) },
   { name:"remove_item",
     description:"Delete an item from the stock list entirely. Only after the user clearly asked for deletion.",
@@ -592,7 +592,7 @@ async function runAgentTool(name, args){
     case "get_inventory":
       return { house: houseCode, items: items.map(i=>({
         name:i.name, qty:i.qty, unit:i.unit, lowAt:i.threshold,
-        status:statusOf(i), category:i.category, boughtTick: !!i.bought,
+        status:statusOf(i), category:i.category, orderedNotArrived: !!i.bought,
         daysSinceLastUse: i.lastUsedAt ? daysSince(i.lastUsedAt) : null,
         recentUsage: (i.usageLog||[]).slice(0,5).map(e=>({ date:new Date(e.at).toISOString().slice(0,10), used:e.used }))
       })) };
@@ -610,7 +610,7 @@ async function runAgentTool(name, args){
       const it = need();
       const qty = Math.max(0, Math.round(Number(args.qty)||0));
       await updateDoc(doc(itemsCol(), it.id), {
-        qty, fullQty: Math.max(it.fullQty||1, qty), bought:false, updatedAt:serverTimestamp(),
+        qty, fullQty: Math.max(it.fullQty||1, qty), ...(qty>it.qty ? { bought:false } : {}), updatedAt:serverTimestamp(),
         ...usagePatch(it, qty)
       });
       return { ok:true, name:it.name, qty, unit:it.unit, status: qty<=0?"out":qty<=it.threshold?"low":"ok" };
@@ -623,7 +623,7 @@ async function runAgentTool(name, args){
     case "mark_bought": {
       const it = need();
       await toggleBought(it.id, args.bought !== false);
-      return { ok:true, name:it.name, boughtTick: args.bought !== false };
+      return { ok:true, name:it.name, orderedNotArrived: args.bought !== false };
     }
     case "remove_item": {
       const it = need();
@@ -830,7 +830,7 @@ function openAdvice(item){
 // ---------- render ----------
 function render(){
   if(!houseCode){ renderGate(); return; }
-  const low = items.filter(i=>statusOf(i)!=="ok");
+  const low = items.filter(i=>statusOf(i)!=="ok" || i.bought);
   const rank = { out:0, low:1, ok:2 };
 
   let listHTML = "";
@@ -849,11 +849,11 @@ function render(){
       listHTML = `<div class="list">${vis.map(cardHTML).join("")}</div>`;
     }
   } else if(view==="shopping"){
-    const sorted = [...low].sort((a,b)=>rank[statusOf(a)]-rank[statusOf(b)]);
+    const sorted = [...low].sort((a,b)=> !!a.bought-!!b.bought || rank[statusOf(a)]-rank[statusOf(b)]);
     listHTML = low.length===0
       ? `<div class="empty"><div class="big">✅</div><b>Nothing to buy</b>
          Everything is above its low-stock level. Items appear here automatically when they run low.</div>`
-      : `<div class="hint">Tick items as you buy them, then tap Restocked to update your stock.</div>
+      : `<div class="hint">Tap Ordered once you've bought something online, then Arrived when the parcel comes.</div>
          <div class="list">${sorted.map(shopHTML).join("")}</div>`;
   } else {
     const sorted = [...items].sort((a,b)=> (b.lastUsedAt||0)-(a.lastUsedAt||0) || a.name.localeCompare(b.name));
@@ -976,7 +976,7 @@ function cardHTML(i){
       ${thumbHTML(i)}
       <div class="infotext">
         <div class="name">${esc(i.name)}</div>
-        <div class="meta"><span class="badge ${st}">${stLabel[st]}</span><span class="cat">${cat.icon} ${cat.label}</span>${i.lastUsedAt?`<span class="cat">⏱ used ${agoTxt(i.lastUsedAt)}</span>`:""}</div>
+        <div class="meta"><span class="badge ${st}">${stLabel[st]}</span>${i.bought?`<span class="badge ordered">📦 On the way</span>`:""}<span class="cat">${cat.icon} ${cat.label}</span>${i.lastUsedAt?`<span class="cat">⏱ used ${agoTxt(i.lastUsedAt)}</span>`:""}</div>
       </div>
     </button>
     <div class="stepper">
@@ -1012,20 +1012,24 @@ function usageHTML(i){
     ${days!==null?`<button class="del" data-ulclear="${i.id}" aria-label="Clear usage history for ${esc(i.name)}">🗑</button>`:""}
   </div>`;
 }
+const orderedLabel = (i)=> `📦 Ordered${i.orderedAt?` ${fmtDate(i.orderedAt)}`:""} · not arrived`;
 function shopHTML(i){
   const st = statusOf(i);
   return `<div class="card shopcard">
     <div class="shoptop">
-      <input type="checkbox" data-buy="${i.id}" ${i.bought?"checked":""}>
       ${thumbHTML(i)}
       <div class="info">
-        <div class="name ${i.bought?"done":""}">${esc(i.name)}</div>
-        <div class="meta"><span class="badge ${st}">${stLabel[st]} · ${i.qty} ${esc(i.unit)} left</span></div>
+        <div class="name">${esc(i.name)}</div>
+        <div class="meta"><span class="badge ${st}">${stLabel[st]} · ${i.qty} ${esc(i.unit)} left</span>${i.bought?`<span class="badge ordered">${orderedLabel(i)}</span>`:""}</div>
       </div>
     </div>
     <div class="shopbtns">
-      <button class="advice" data-advice="${i.id}">💡 Where?</button>
-      <button class="restock" data-restock="${i.id}">Restocked</button>
+      ${i.bought
+        ? `<button class="advice" data-order="${i.id}" data-v="">Undo order</button>
+           <button class="restock" data-restock="${i.id}">Arrived</button>`
+        : `<button class="advice" data-advice="${i.id}">💡 Where?</button>
+           <button class="advice" data-order="${i.id}" data-v="1">📦 Ordered</button>
+           <button class="restock" data-restock="${i.id}">Restocked</button>`}
     </div>
   </div>`;
 }
@@ -1065,7 +1069,7 @@ function bind(){
       await clearUsage(it.id); toast(`${it.name} usage history cleared`);
     }
   });
-  document.querySelectorAll("[data-buy]").forEach(b=> b.onchange=()=>toggleBought(b.dataset.buy, b.checked));
+  document.querySelectorAll("[data-order]").forEach(b=> b.onclick=()=>toggleBought(b.dataset.order, !!b.dataset.v));
   document.querySelectorAll("[data-quick]").forEach(b=> b.onclick=()=>saveItem(QUICK[Number(b.dataset.quick)]));
   const s = $("#searchIn");
   if(s){ s.oninput = ()=>{ search=s.value; render(); const n=$("#searchIn"); n.focus(); n.setSelectionRange(n.value.length,n.value.length); }; }
